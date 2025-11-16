@@ -1,0 +1,64 @@
+{
+  "service": {
+    "name": "api-gateway",
+    "id": "api-gateway",
+    "port": 3000,
+    "tags": [
+      "api",
+      "gateway",
+      "production"
+    ],
+    "meta": {
+      "version": "1.0.0",
+      "environment": "production"
+    },
+    "checks": [
+      {
+        "id": "api-gateway-health",
+        "name": "API Gateway Health Check",
+        "http": "http://api-gateway.api-gateway:3000/health",
+        "interval": "10s",
+        "timeout": "5s"
+      },
+      {
+        "id": "api-gateway-ready",
+        "name": "API Gateway Readiness Check",
+        "http": "http://api-gateway.api-gateway:3000/ready",
+        "interval": "5s",
+        "timeout": "3s"
+      }
+    ],
+    "connect": {
+      "sidecar_service": {
+        "proxy": {
+          "upstreams": [
+            {
+              "destination_name": "llm-finetuning-lab",
+              "local_bind_port": 8001
+            },
+            {
+              "destination_name": "ml-models",
+              "local_bind_port": 8002
+            },
+            {
+              "destination_name": "agentic-ai",
+              "local_bind_port": 8003
+            },
+            {
+              "destination_name": "knowledge-graph-builder",
+              "local_bind_port": 8004
+            },
+            {
+              "destination_name": "content-pipeline-orchestrator",
+              "local_bind_port": 8005
+            },
+            {
+              "destination_name": "ai-content-publisher",
+              "local_bind_port": 8006
+            }
+          ]
+        }
+      }
+    }
+  }
+}

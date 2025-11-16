@@ -1,0 +1,129 @@
+name: Terraform Apply
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform-apply.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options:
+          - production
+          - staging
+          - development
+
+env:
+  TF_VERSION: '1.6.0'
+
+jobs:
+  apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'production' }}
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+        aws-region: us-east-1
+
+    - name: Configure GCP credentials
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+        service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+    - name: Configure Azure credentials
+      uses: azure/login@v1
+      with:
+        client-id: ${{ secrets.AZURE_CLIENT_ID }}
+        tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+        subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+
+    - name: Terraform Init
+      working-directory: terraform/environments/${{ github.event.inputs.environment || 'production' }}
+      run: terraform init
+
+    - name: Terraform Apply
+      working-directory: terraform/environments/${{ github.event.inputs.environment || 'production' }}
+      run: terraform apply -auto-approve
+
+    - name: Save Outputs
+      working-directory: terraform/environments/${{ github.event.inputs.environment || 'production' }}
+      run: |
+        terraform output -json > outputs.json
+        cat outputs.json
+
+    - name: Update Kubernetes Configs
+      run: |
+        # Update kubeconfig for EKS clusters
+        aws eks update-kubeconfig --name synthoraai-primary --region us-east-1
+        aws eks update-kubeconfig --name synthoraai-west --region us-west-2
+        aws eks update-kubeconfig --name synthoraai-eu --region eu-west-1
+
+        # Update kubeconfig for GKE
+        gcloud container clusters get-credentials synthoraai-gcp-primary --region us-central1
+
+        # Update kubeconfig for AKS
+        az aks get-credentials --resource-group synthoraai-production --name synthoraai-aks
+
+    - name: Deploy Kubernetes Resources
+      run: |
+        # Deploy Vault
+        kubectl apply -f kubernetes/vault/
+
+        # Deploy Consul
+        kubectl apply -f kubernetes/consul/
+
+        # Deploy monitoring stack
+        helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+        helm repo add grafana https://grafana.github.io/helm-charts
+        helm repo update
+
+        helm upgrade --install prometheus prometheus-community/kube-prometheus-stack \
+          -f monitoring/prometheus/values.yaml \
+          --namespace monitoring \
+          --create-namespace
+
+        helm upgrade --install loki grafana/loki-stack \
+          -f monitoring/loki/values.yaml \
+          --namespace monitoring
+
+    - name: Notify Slack
+      if: always()
+      uses: slackapi/slack-github-action@v1
+      with:
+        payload: |
+          {
+            "text": "Terraform Apply ${{ job.status }} for ${{ github.event.inputs.environment || 'production' }}",
+            "blocks": [
+              {
+                "type": "section",
+                "text": {
+                  "type": "mrkdwn",
+                  "text": "*Terraform Apply*\nEnvironment: ${{ github.event.inputs.environment || 'production' }}\nStatus: ${{ job.status }}\nCommit: ${{ github.sha }}\nActor: ${{ github.actor }}"
+                }
+              }
+            ]
+          }
+      env:
+        SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

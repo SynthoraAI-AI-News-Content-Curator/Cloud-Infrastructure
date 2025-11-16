@@ -1,0 +1,118 @@
+name: Deploy Kubernetes Services
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'kubernetes/**'
+      - '.github/workflows/kubernetes-deploy.yml'
+  workflow_dispatch:
+    inputs:
+      service:
+        description: 'Service to deploy (or all)'
+        required: true
+        default: 'all'
+      environment:
+        description: 'Environment'
+        required: true
+        type: choice
+        options:
+          - production
+          - staging
+          - development
+
+jobs:
+  deploy:
+    name: Deploy to Kubernetes
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'production' }}
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+        aws-region: us-east-1
+
+    - name: Setup kubectl
+      uses: azure/setup-kubectl@v3
+      with:
+        version: 'v1.28.0'
+
+    - name: Setup Helm
+      uses: azure/setup-helm@v3
+      with:
+        version: '3.12.0'
+
+    - name: Update kubeconfig
+      run: |
+        aws eks update-kubeconfig --name synthoraai-primary --region us-east-1
+
+    - name: Deploy Services
+      run: |
+        SERVICE="${{ github.event.inputs.service || 'all' }}"
+
+        if [ "$SERVICE" == "all" ]; then
+          echo "Deploying all services..."
+          for dir in kubernetes/services/*/; do
+            service=$(basename "$dir")
+            echo "Deploying $service..."
+            kubectl apply -f "$dir" --recursive
+          done
+        else
+          echo "Deploying $SERVICE..."
+          kubectl apply -f "kubernetes/services/$SERVICE/" --recursive
+        fi
+
+    - name: Wait for Deployments
+      run: |
+        SERVICE="${{ github.event.inputs.service || 'all' }}"
+
+        if [ "$SERVICE" == "all" ]; then
+          for dir in kubernetes/services/*/; do
+            service=$(basename "$dir")
+            namespace=$(echo "$service" | tr '_' '-')
+            kubectl wait --for=condition=available --timeout=300s \
+              deployment --all -n "$namespace" || true
+          done
+        else
+          namespace=$(echo "$SERVICE" | tr '_' '-')
+          kubectl wait --for=condition=available --timeout=300s \
+            deployment --all -n "$namespace"
+        fi
+
+    - name: Verify Deployments
+      run: |
+        kubectl get deployments --all-namespaces
+        kubectl get pods --all-namespaces
+        kubectl get services --all-namespaces
+
+    - name: Run Smoke Tests
+      run: |
+        # Test API Gateway
+        kubectl run curl-test --image=curlimages/curl:latest --rm -i --restart=Never -- \
+          curl -f http://api-gateway.api-gateway/health || echo "API Gateway health check failed"
+
+    - name: Notify Slack
+      if: always()
+      uses: slackapi/slack-github-action@v1
+      with:
+        payload: |
+          {
+            "text": "Kubernetes Deployment ${{ job.status }}",
+            "blocks": [
+              {
+                "type": "section",
+                "text": {
+                  "type": "mrkdwn",
+                  "text": "*Kubernetes Deployment*\nService: ${{ github.event.inputs.service || 'all' }}\nEnvironment: ${{ github.event.inputs.environment || 'production' }}\nStatus: ${{ job.status }}\nCommit: ${{ github.sha }}\nActor: ${{ github.actor }}"
+                }
+              }
+            ]
+          }
+      env:
+        SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

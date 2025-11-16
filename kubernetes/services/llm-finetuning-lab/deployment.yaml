@@ -1,0 +1,175 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm-finetuning-lab
+  labels:
+    app: llm-finetuning-lab
+    istio-injection: enabled
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-finetuning-lab
+  namespace: llm-finetuning-lab
+  labels:
+    app: llm-finetuning-lab
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: llm-finetuning-lab
+  template:
+    metadata:
+      labels:
+        app: llm-finetuning-lab
+        version: v1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "llm-finetuning-lab"
+        vault.hashicorp.com/agent-inject-secret-config: "secret/data/llm-finetuning-lab"
+    spec:
+      serviceAccountName: llm-finetuning-lab
+      tolerations:
+      - key: nvidia.com/gpu
+        operator: Equal
+        value: "true"
+        effect: NoSchedule
+      nodeSelector:
+        workload: gpu
+      containers:
+      - name: llm-finetuning-lab
+        image: ghcr.io/synthoraai/llm-finetuning-lab:latest
+        imagePullPolicy: Always
+        resources:
+          requests:
+            memory: "16Gi"
+            cpu: "4"
+            nvidia.com/gpu: 1
+          limits:
+            memory: "32Gi"
+            cpu: "8"
+            nvidia.com/gpu: 1
+        env:
+        - name: MODEL_STORAGE_BUCKET
+          value: "s3://synthoraai-ml-models"
+        - name: VAULT_ADDR
+          value: "http://vault.vault:8200"
+        - name: PROMETHEUS_MULTIPROC_DIR
+          value: /tmp/prometheus
+        ports:
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        - containerPort: 8000
+          name: training
+          protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 60
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 5
+        volumeMounts:
+        - name: model-storage
+          mountPath: /models
+        - name: datasets
+          mountPath: /datasets
+        - name: cache
+          mountPath: /cache
+      volumes:
+      - name: model-storage
+        persistentVolumeClaim:
+          claimName: model-storage-pvc
+      - name: datasets
+        persistentVolumeClaim:
+          claimName: datasets-pvc
+      - name: cache
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-finetuning-lab
+  namespace: llm-finetuning-lab
+  labels:
+    app: llm-finetuning-lab
+spec:
+  selector:
+    app: llm-finetuning-lab
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8080
+  - name: training
+    port: 8000
+    targetPort: 8000
+  type: ClusterIP
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: llm-finetuning-lab
+  namespace: llm-finetuning-lab
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::ACCOUNT_ID:role/llm-finetuning-lab"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-storage-pvc
+  namespace: llm-finetuning-lab
+spec:
+  accessModes:
+  - ReadWriteMany
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 500Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: datasets-pvc
+  namespace: llm-finetuning-lab
+spec:
+  accessModes:
+  - ReadWriteMany
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 1Ti
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: llm-finetuning-lab
+  namespace: llm-finetuning-lab
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: llm-finetuning-lab
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
